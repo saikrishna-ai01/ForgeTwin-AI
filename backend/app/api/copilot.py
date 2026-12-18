@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -22,7 +24,7 @@ router = APIRouter(
 class CopilotRequest(BaseModel):
     machine_id: int = Field(
         ...,
-        description="Machine ID to analyze.",
+        description="Machine ID to analyze and use as the selected-machine context.",
     )
     question: str = Field(
         ...,
@@ -33,6 +35,337 @@ class CopilotRequest(BaseModel):
 
 
 copilot_service = CopilotService()
+
+ACTIVE_INCIDENT_STATUSES = ("open", "acknowledged", "in_progress")
+
+HEALTH_RANK = {
+    "critical": 3,
+    "warning": 2,
+    "healthy": 1,
+    "unknown": 0,
+}
+
+ANOMALY_RANK = {
+    "critical": 3,
+    "warning": 2,
+    "normal": 1,
+    "insufficient_data": 0,
+}
+
+
+def _latest_telemetry(db: Session, machine_id: int):
+    return (
+        db.query(Telemetry)
+        .filter(Telemetry.machine_id == machine_id)
+        .order_by(
+            Telemetry.recorded_at.desc(),
+            Telemetry.id.desc(),
+        )
+        .first()
+    )
+
+
+def _analyze_anomaly(
+    db: Session,
+    machine_id: int,
+    telemetry,
+) -> dict:
+    try:
+        return analyze_machine_anomaly(
+            db=db,
+            machine_id=machine_id,
+            latest_telemetry=telemetry,
+        )
+
+    except ValueError as exc:
+        return {
+            "machine_id": machine_id,
+            "telemetry_id": telemetry.id,
+            "recorded_at": telemetry.recorded_at,
+            "is_anomaly": False,
+            "anomaly_score": None,
+            "risk_level": "insufficient_data",
+            "training_records": 0,
+            "analysis_status": "insufficient_data",
+            "message": str(exc),
+        }
+
+
+def _active_incidents_by_machine(db: Session) -> dict:
+    incidents = (
+        db.query(Incident)
+        .filter(
+            Incident.status.in_(ACTIVE_INCIDENT_STATUSES)
+        )
+        .order_by(Incident.created_at.desc())
+        .all()
+    )
+
+    grouped = {}
+
+    for incident in incidents:
+        grouped.setdefault(
+            incident.machine_id,
+            [],
+        ).append(incident)
+
+    return grouped
+
+
+def build_plant_operations_summary(
+    db: Session,
+    selected_machine_summary: dict | None = None,
+) -> dict:
+    """
+    Build fleet-wide operational evidence.
+
+    This function does not modify machine, telemetry,
+    or incident records.
+    """
+
+    now = datetime.utcnow()
+    recent_cutoff = now - timedelta(minutes=2)
+
+    machines = (
+        db.query(Machine)
+        .order_by(Machine.id.asc())
+        .all()
+    )
+
+    incidents_by_machine = _active_incidents_by_machine(db)
+
+    selected_machine_id = None
+    selected_anomaly = None
+
+    if selected_machine_summary:
+        selected_machine_id = (
+            selected_machine_summary["machine"]["id"]
+        )
+
+        selected_anomaly = (
+            selected_machine_summary["anomaly"]
+        )
+
+    fleet = []
+
+    for machine in machines:
+
+        telemetry = _latest_telemetry(
+            db,
+            machine.id,
+        )
+
+        machine_incidents = incidents_by_machine.get(
+            machine.id,
+            [],
+        )
+
+        if telemetry is None:
+            fleet.append({
+                "id": machine.id,
+                "machine_code": machine.machine_code,
+                "name": machine.name,
+                "location": machine.location,
+                "is_active": machine.is_active,
+                "connectivity_status": "no_telemetry",
+                "telemetry_is_stale": None,
+                "telemetry_age_seconds": None,
+                "health_score": None,
+                "health_status": "unknown",
+                "anomaly_score": None,
+                "anomaly_risk_level": "insufficient_data",
+                "active_incident_count": len(
+                    machine_incidents
+                ),
+                "active_incidents": [
+                    {
+                        "id": item.id,
+                        "severity": item.severity,
+                        "status": item.status,
+                        "title": item.title,
+                    }
+                    for item in machine_incidents
+                ],
+                "telemetry": None,
+            })
+
+            continue
+
+        age_seconds = max(
+            0,
+            int(
+                (
+                    now - telemetry.recorded_at
+                ).total_seconds()
+            ),
+        )
+
+        is_online = (
+            telemetry.recorded_at >= recent_cutoff
+        )
+
+        health = evaluate_machine_health(
+            temperature=float(telemetry.temperature),
+            vibration=float(telemetry.vibration),
+            power_consumption=float(
+                telemetry.power_consumption
+            ),
+            rpm=float(telemetry.rpm),
+        )
+
+        if machine.id == selected_machine_id:
+            anomaly = selected_anomaly
+        else:
+            anomaly = _analyze_anomaly(
+                db,
+                machine.id,
+                telemetry,
+            )
+
+        fleet.append({
+            "id": machine.id,
+            "machine_code": machine.machine_code,
+            "name": machine.name,
+            "location": machine.location,
+            "is_active": machine.is_active,
+            "connectivity_status": (
+                "online" if is_online else "offline"
+            ),
+            "telemetry_is_stale": not is_online,
+            "telemetry_age_seconds": age_seconds,
+            "telemetry_recorded_at": telemetry.recorded_at,
+            "health_score": health.health_score,
+            "health_status": health.status,
+            "anomaly_score": anomaly.get(
+                "anomaly_score"
+            ),
+            "anomaly_risk_level": anomaly.get(
+                "risk_level",
+                "insufficient_data",
+            ),
+            "anomaly_is_anomaly": anomaly.get(
+                "is_anomaly"
+            ),
+            "active_incident_count": len(
+                machine_incidents
+            ),
+            "active_incidents": [
+                {
+                    "id": item.id,
+                    "severity": item.severity,
+                    "status": item.status,
+                    "title": item.title,
+                }
+                for item in machine_incidents
+            ],
+            "telemetry": {
+                "temperature_c": float(
+                    telemetry.temperature
+                ),
+                "vibration_mm_s": float(
+                    telemetry.vibration
+                ),
+                "power_kw": float(
+                    telemetry.power_consumption
+                ),
+                "rpm": float(telemetry.rpm),
+            },
+        })
+
+    # Deterministic evidence ordering.
+    # This is NOT a failure probability.
+
+    ranked = sorted(
+        fleet,
+        key=lambda item: (
+            HEALTH_RANK.get(
+                item["health_status"],
+                0,
+            ),
+            ANOMALY_RANK.get(
+                item["anomaly_risk_level"],
+                0,
+            ),
+            item["active_incident_count"],
+            (
+                1
+                if item["connectivity_status"] == "offline"
+                else 0
+            ),
+        ),
+        reverse=True,
+    )
+
+    ranking = []
+    previous_key = None
+    current_rank = 0
+
+    for item in ranked:
+
+        key = (
+            HEALTH_RANK.get(
+                item["health_status"],
+                0,
+            ),
+            ANOMALY_RANK.get(
+                item["anomaly_risk_level"],
+                0,
+            ),
+            item["active_incident_count"],
+            (
+                1
+                if item["connectivity_status"] == "offline"
+                else 0
+            ),
+        )
+
+        if key != previous_key:
+            current_rank += 1
+            previous_key = key
+
+        ranking.append({
+            "rank": current_rank,
+            "machine_id": item["id"],
+            "machine_code": item["machine_code"],
+            "name": item["name"],
+            "health_status": item["health_status"],
+            "health_score": item["health_score"],
+            "anomaly_risk_level": item[
+                "anomaly_risk_level"
+            ],
+            "anomaly_score": item["anomaly_score"],
+            "connectivity_status": item[
+                "connectivity_status"
+            ],
+            "active_incident_count": item[
+                "active_incident_count"
+            ],
+            "ranking_basis": (
+                "Health severity, anomaly risk, active "
+                "incident count, then offline connectivity. "
+                "This is an evidence ordering, not a "
+                "probability of failure."
+            ),
+        })
+
+    return {
+        "snapshot_at": now,
+        "machine_count": len(fleet),
+        "active_incident_count": sum(
+            item["active_incident_count"]
+            for item in fleet
+        ),
+        "ranking_method": (
+            "Lexicographic evidence ordering: health severity "
+            "(critical > warning > healthy > unknown), "
+            "anomaly risk "
+            "(critical > warning > normal > insufficient_data), "
+            "active incident count, then offline connectivity. "
+            "No failure probability is calculated."
+        ),
+        "machines": fleet,
+        "risk_ranking": ranking,
+    }
 
 
 def build_operations_summary(
@@ -52,11 +385,9 @@ def build_operations_summary(
             detail="Machine not found.",
         )
 
-    latest_telemetry = (
-        db.query(Telemetry)
-        .filter(Telemetry.machine_id == machine_id)
-        .order_by(Telemetry.recorded_at.desc())
-        .first()
+    latest_telemetry = _latest_telemetry(
+        db,
+        machine_id,
     )
 
     if latest_telemetry is None:
@@ -65,33 +396,65 @@ def build_operations_summary(
             detail="No telemetry available for this machine.",
         )
 
-    health = evaluate_machine_health(
-        temperature=float(latest_telemetry.temperature),
-        vibration=float(latest_telemetry.vibration),
-        power_consumption=float(
-            latest_telemetry.power_consumption
-        ),
-        rpm=float(latest_telemetry.rpm),
+    now = datetime.utcnow()
+
+    recent_cutoff = now - timedelta(minutes=2)
+
+    telemetry_last_received_at = (
+        latest_telemetry.recorded_at
     )
 
-    try:
-        anomaly = analyze_machine_anomaly(
-            db=db,
-            machine_id=machine_id,
-            latest_telemetry=latest_telemetry,
-        )
-    except ValueError as exc:
-        anomaly = {
-            "machine_id": machine_id,
-            "telemetry_id": latest_telemetry.id,
-            "recorded_at": latest_telemetry.recorded_at,
-            "is_anomaly": False,
-            "anomaly_score": None,
-            "risk_level": "insufficient_data",
-            "training_records": 0,
-            "analysis_status": "insufficient_data",
-            "message": str(exc),
-        }
+    is_online = (
+        telemetry_last_received_at >= recent_cutoff
+    )
+
+    telemetry_is_stale = not is_online
+
+    connectivity_status = (
+        "online" if is_online else "offline"
+    )
+
+    telemetry_age_seconds = max(
+        0,
+        int(
+            (
+                now - telemetry_last_received_at
+            ).total_seconds()
+        ),
+    )
+
+    temperature = float(
+        latest_telemetry.temperature
+    )
+
+    vibration = float(
+        latest_telemetry.vibration
+    )
+
+    power_consumption = float(
+        latest_telemetry.power_consumption
+    )
+
+    rpm = float(latest_telemetry.rpm)
+
+    health = evaluate_machine_health(
+        temperature=temperature,
+        vibration=vibration,
+        power_consumption=power_consumption,
+        rpm=rpm,
+    )
+
+    health_status = health.status
+
+    displayed_status = (
+        health_status if is_online else "offline"
+    )
+
+    anomaly = _analyze_anomaly(
+        db,
+        machine_id,
+        latest_telemetry,
+    )
 
     maintenance = assess_machine_maintenance(
         db=db,
@@ -104,7 +467,9 @@ def build_operations_summary(
         db.query(Incident)
         .filter(
             Incident.machine_id == machine_id,
-            Incident.status == "open",
+            Incident.status.in_(
+                ACTIVE_INCIDENT_STATUSES
+            ),
         )
         .order_by(Incident.created_at.desc())
         .all()
@@ -116,7 +481,9 @@ def build_operations_summary(
             hours=1,
             db=db,
         )
+
     except HTTPException as exc:
+
         if exc.status_code == 404:
             energy = {
                 "status": "unavailable",
@@ -134,33 +501,33 @@ def build_operations_summary(
         "name": machine.name,
         "machine_type": machine.machine_type,
         "location": machine.location,
-        "status": machine.status,
-        "temperature": machine.temperature,
-        "vibration": machine.vibration,
-        "power_consumption": machine.power_consumption,
-        "rpm": machine.rpm,
-        "health_score": machine.health_score,
+        "status": displayed_status,
+        "connectivity_status": connectivity_status,
+        "health_status": health_status,
         "is_active": machine.is_active,
+        "is_online": is_online,
+        "telemetry_is_stale": telemetry_is_stale,
+        "telemetry_last_received_at": (
+            telemetry_last_received_at
+        ),
+        "telemetry_age_seconds": telemetry_age_seconds,
+        "temperature": temperature,
+        "vibration": vibration,
+        "power_consumption": power_consumption,
+        "rpm": rpm,
+        "health_score": health.health_score,
     }
 
     telemetry_data = {
         "id": latest_telemetry.id,
         "machine_id": latest_telemetry.machine_id,
-
-        # Preserve the existing frontend API contract.
-        # Units are explicitly documented in the AI evidence context.
-        "temperature": float(
-            latest_telemetry.temperature
-        ),
-        "vibration": float(
-            latest_telemetry.vibration
-        ),
-        "power_consumption": float(
-            latest_telemetry.power_consumption
-        ),
-        "rpm": float(latest_telemetry.rpm),
-
+        "temperature": temperature,
+        "vibration": vibration,
+        "power_consumption": power_consumption,
+        "rpm": rpm,
         "recorded_at": latest_telemetry.recorded_at,
+        "is_stale": telemetry_is_stale,
+        "age_seconds": telemetry_age_seconds,
     }
 
     health_data = {
@@ -190,10 +557,12 @@ def build_operations_summary(
         for incident in incidents
     ]
 
-    return {
+    summary = {
         "snapshot": {
             "telemetry_id": latest_telemetry.id,
             "recorded_at": latest_telemetry.recorded_at,
+            "telemetry_is_stale": telemetry_is_stale,
+            "telemetry_age_seconds": telemetry_age_seconds,
         },
         "units": {
             "temperature": "°C",
@@ -211,12 +580,23 @@ def build_operations_summary(
         "energy": energy,
     }
 
+    # Attach fleet-wide evidence for comparison questions.
+    summary["plant_operations"] = (
+        build_plant_operations_summary(
+            db=db,
+            selected_machine_summary=summary,
+        )
+    )
+
+    return summary
+
 
 @router.post("/chat")
 def chat_with_copilot(
     request: CopilotRequest,
     db: Session = Depends(get_db),
 ):
+
     operations_summary = build_operations_summary(
         db=db,
         machine_id=request.machine_id,
@@ -227,6 +607,7 @@ def chat_with_copilot(
             question=request.question,
             operations_summary=operations_summary,
         )
+
     except RuntimeError as exc:
         raise HTTPException(
             status_code=503,
@@ -245,14 +626,13 @@ def chat_with_copilot(
             "telemetry": operations_summary["telemetry"],
             "health": operations_summary["health"],
             "anomaly": operations_summary["anomaly"],
-            "maintenance": operations_summary[
-                "maintenance"
-            ],
-            "energy": operations_summary[
-                "energy"
-            ],
+            "maintenance": operations_summary["maintenance"],
+            "energy": operations_summary["energy"],
             "active_incidents": operations_summary[
                 "incidents"
+            ],
+            "plant_operations": operations_summary[
+                "plant_operations"
             ],
             "units": operations_summary["units"],
         },

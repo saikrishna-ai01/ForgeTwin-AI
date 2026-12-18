@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
@@ -37,17 +37,23 @@ def get_energy_analytics(
             detail="Machine not found.",
         )
 
-    cutoff = datetime.utcnow() - timedelta(
-        hours=hours
-    )
+    now = datetime.utcnow()
+
+    requested_duration_seconds = hours * 3600
+
+    cutoff = now - timedelta(hours=hours)
 
     telemetry_records = (
         db.query(Telemetry)
         .filter(
             Telemetry.machine_id == machine_id,
             Telemetry.recorded_at >= cutoff,
+            Telemetry.recorded_at <= now,
         )
-        .order_by(Telemetry.recorded_at.asc())
+        .order_by(
+            Telemetry.recorded_at.asc(),
+            Telemetry.id.asc(),
+        )
         .all()
     )
 
@@ -62,14 +68,23 @@ def get_energy_analytics(
         for record in telemetry_records
     ]
 
-    average_power = sum(power_values) / len(
-        power_values
+    average_power = (
+        sum(power_values) / len(power_values)
     )
 
     peak_power = max(power_values)
     minimum_power = min(power_values)
 
     estimated_energy_kwh = 0.0
+
+    valid_interval_count = 0
+    excluded_interval_count = 0
+    coverage_duration_seconds = 0.0
+
+    # Trapezoidal integration of power over valid intervals.
+    #
+    # Intervals longer than 60 seconds are excluded to avoid
+    # estimating energy across disconnected telemetry periods.
 
     for current, next_record in zip(
         telemetry_records,
@@ -80,12 +95,12 @@ def get_energy_analytics(
             - current.recorded_at
         ).total_seconds()
 
-        # Ignore abnormal gaps so a disconnected simulator
-        # cannot create a false energy spike.
         if elapsed_seconds <= 0:
+            excluded_interval_count += 1
             continue
 
         if elapsed_seconds > 60:
+            excluded_interval_count += 1
             continue
 
         average_interval_power = (
@@ -93,12 +108,45 @@ def get_energy_analytics(
             + float(next_record.power_consumption)
         ) / 2.0
 
-        estimated_energy_kwh += (
+        interval_energy_kwh = (
             average_interval_power
             * elapsed_seconds
             / 3600.0
         )
 
+        estimated_energy_kwh += interval_energy_kwh
+
+        coverage_duration_seconds += elapsed_seconds
+
+        valid_interval_count += 1
+
+    coverage_duration_seconds = min(
+        coverage_duration_seconds,
+        requested_duration_seconds,
+    )
+
+    coverage_duration_minutes = (
+        coverage_duration_seconds / 60.0
+    )
+
+    coverage_percentage = (
+        coverage_duration_seconds
+        / requested_duration_seconds
+    ) * 100.0
+
+    coverage_percentage = min(
+        100.0,
+        coverage_percentage,
+    )
+
+    if coverage_percentage >= 95:
+        coverage_status = "complete"
+    elif coverage_percentage >= 50:
+        coverage_status = "partial"
+    else:
+        coverage_status = "insufficient"
+
+    first_record = telemetry_records[0]
     latest = telemetry_records[-1]
 
     high_consumption_threshold = 20.0
@@ -109,6 +157,11 @@ def get_energy_analytics(
         if float(record.power_consumption)
         >= high_consumption_threshold
     ]
+
+    high_consumption_percentage = (
+        len(high_consumption_readings)
+        / len(telemetry_records)
+    ) * 100.0
 
     if peak_power >= 20:
         energy_status = "high"
@@ -124,14 +177,38 @@ def get_energy_analytics(
             "name": machine.name,
             "location": machine.location,
         },
+
         "period": {
             "hours": hours,
-            "from": telemetry_records[0].recorded_at,
-            "to": telemetry_records[-1].recorded_at,
+            "requested_duration_seconds": (
+                requested_duration_seconds
+            ),
+            "from": first_record.recorded_at,
+            "to": latest.recorded_at,
             "telemetry_records": len(
                 telemetry_records
             ),
         },
+
+        "coverage": {
+            "duration_seconds": round(
+                coverage_duration_seconds,
+                2,
+            ),
+            "duration_minutes": round(
+                coverage_duration_minutes,
+                2,
+            ),
+            "percentage": round(
+                coverage_percentage,
+                2,
+            ),
+            "status": coverage_status,
+            "valid_intervals": valid_interval_count,
+            "excluded_intervals": excluded_interval_count,
+            "maximum_interval_gap_seconds": 60,
+        },
+
         "energy": {
             "current_power_kw": round(
                 float(latest.power_consumption),
@@ -155,20 +232,18 @@ def get_energy_analytics(
             ),
             "energy_status": energy_status,
         },
+
         "high_consumption": {
             "threshold_kw": high_consumption_threshold,
             "readings": len(
                 high_consumption_readings
             ),
             "percentage": round(
-                (
-                    len(high_consumption_readings)
-                    / len(telemetry_records)
-                )
-                * 100,
+                high_consumption_percentage,
                 2,
             ),
         },
+
         "latest_reading": {
             "power_consumption": round(
                 float(latest.power_consumption),

@@ -17,3 +17,13 @@ venv/
 # Build
 dist/
 build/
+
+# Temporary patch and backup files
+.patch_backups/
+*.backup
+forge_twin_snapshot_patch.py
+
+# Editor-generated backup files
+*.bak
+*.chart-backup
+*.pre-chart-backup

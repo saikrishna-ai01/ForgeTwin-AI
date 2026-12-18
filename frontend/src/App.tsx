@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState, type ReactNode } from "react"
+﻿import { lazy, Suspense, useEffect, useState, type ReactNode } from "react"
 
 import {
   Activity,
@@ -42,6 +42,7 @@ const DigitalTwin = lazy(() => import("./components/digital-twin/DigitalTwin"))
 const IncidentCenter = lazy(() => import("./components/incidents/IncidentCenter"))
 const OperationsCopilot = lazy(() => import("./components/copilot/OperationsCopilot"))
 const EnergyIntelligence = lazy(() => import("./components/energy/EnergyIntelligence"))
+const PredictiveMaintenance = lazy(() => import("./components/maintenance/PredictiveMaintenance"))
 
 
 type ActiveView =
@@ -49,6 +50,7 @@ type ActiveView =
   | "incidents"
   | "copilot"
   | "energy"
+  | "maintenance"
 
 
 function App() {
@@ -249,7 +251,7 @@ function App() {
             incident.severity === "critical",
         ) || liveOperations.plant.critical > 0
       ? "Attention Required"
-      : liveOperations.plant.machines_online > 0 ||
+      : liveOperations.plant.machines_offline > 0 ||
           liveOperations.plant.warning > 0
         ? "Degraded"
         : "Operational"
@@ -336,6 +338,12 @@ function App() {
               }
               label="Energy"
             />
+            <NavButton
+              active={activeView === "maintenance"}
+              onClick={() => setActiveView("maintenance")}
+              icon={<Activity className="h-4 w-4" />}
+              label="Maintenance"
+            />
 
             <NavButton
               active={activeView === "incidents"}
@@ -409,6 +417,12 @@ function App() {
         <Suspense fallback={<FeatureLoading label="Loading incident center..." />}>
           <IncidentCenter />
         </Suspense>
+      ) : activeView === "maintenance" ? (
+        <main className="p-4 lg:p-6">
+          <Suspense fallback={<FeatureLoading label="Loading predictive maintenance..." />}>
+            <PredictiveMaintenance machine={selectedMachine} />
+          </Suspense>
+        </main>
       ) : (
 
         /* DASHBOARD */

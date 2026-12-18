@@ -2,31 +2,25 @@ import { lazy, Suspense, useEffect, useState } from "react"
 
 const DigitalTwinScene = lazy(() => import("./DigitalTwinScene"))
 
-
 import {
-
   getDashboard,
-
-  getMachineAnomaly,
-  getMachineMaintenance,
-
+  getMachineOperationsSummary,
+  getActiveIncidents,
 } from "../../services/api"
-
-
 
 import type {
-
   AnomalyAnalysis,
-
   MaintenanceAssessment,
-
+  OperationsSummary,
   Machine,
-
+  Incident,
 } from "../../services/api"
 
-
-
-
+// Snapshot metadata returned by the updated maintenance endpoint.
+type MaintenanceAssessmentWithSnapshot = MaintenanceAssessment & {
+  telemetry_id?: number
+  telemetry_recorded_at?: string
+}
 
 // =========================================================
 
@@ -120,6 +114,19 @@ function getRiskColor(riskLevel: string) {
 
 // =========================================================
 
+function formatTelemetryTimestamp(value: string | null | undefined) {
+  if (!value) return "Timestamp unavailable"
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return "Timestamp unavailable"
+  return date.toLocaleString()
+}
+
+function getLastKnownHealthStatus(score: number) {
+  if (score < 50) return "critical"
+  if (score < 80) return "warning"
+  return "healthy"
+}
+
 // SELECTED MACHINE PANEL
 
 // =========================================================
@@ -127,110 +134,45 @@ function getRiskColor(riskLevel: string) {
 
 
 function SelectedMachinePanel({
-
   machine,
-
   anomaly,
-
   anomalyLoading,
-
   anomalyError,
-
+  maintenance,
+  maintenanceLoading,
+  maintenanceError,
+  incidents,
+  incidentError,
   onClose,
-
 }: {
-
   machine: Machine
-
   anomaly: AnomalyAnalysis | null
-
   anomalyLoading: boolean
-
   anomalyError: string | null
-
+  maintenance: MaintenanceAssessmentWithSnapshot | null
+  maintenanceLoading: boolean
+  maintenanceError: string | null
+  incidents: Incident[]
+  incidentError: string | null
   onClose: () => void
 
 }) {
-
-  const statusColor = getStatusColor(
-
-    machine.status,
-
-  )
-
-
-
+  const statusColor = getStatusColor(machine.status)
+  const hasRecordedTelemetry = [
+    machine.temperature,
+    machine.vibration,
+    machine.power_consumption,
+    machine.rpm,
+  ].some((value) => value !== null && value !== undefined)
+  const isOffline = machine.status === "offline"
   const riskColor = anomaly
-
     ? getRiskColor(anomaly.risk_level)
-
     : "#64748b"
 
+  const machineIncidents = incidents.filter(
+    (incident) => incident.machine_id === machine.id
+  )
 
-
-  const [maintenance, setMaintenance] =
-    useState<MaintenanceAssessment | null>(null)
-
-  const [maintenanceLoading, setMaintenanceLoading] =
-    useState(false)
-
-  const [maintenanceError, setMaintenanceError] =
-    useState<string | null>(null)
-
-
-
-  useEffect(() => {
-    let cancelled = false
-
-    const loadMaintenance = async () => {
-      if (machine.status === "offline") {
-        setMaintenance(null)
-        setMaintenanceLoading(false)
-        setMaintenanceError(
-          "Machine is offline. No telemetry available for maintenance assessment.",
-        )
-        return
-      }
-
-      try {
-        setMaintenanceLoading(true)
-        setMaintenanceError(null)
-
-        const result = await getMachineMaintenance(machine.id)
-
-        if (!cancelled) {
-          setMaintenance(result)
-        }
-      } catch (err) {
-        console.error(
-          "Machine maintenance assessment failed:",
-          err,
-        )
-        if (!cancelled) {
-          setMaintenance(null)
-          setMaintenanceError(
-            "Predictive maintenance assessment is currently unavailable.",
-          )
-        }
-      } finally {
-        if (!cancelled) {
-          setMaintenanceLoading(false)
-        }
-      }
-    }
-
-    loadMaintenance()
-
-    const interval = window.setInterval(
-      loadMaintenance,
-      5000,
-    )
-
-    return () => {
-      cancelled = true
-      window.clearInterval(interval)
-    }
-  }, [machine.id, machine.status])
 
 
 
@@ -238,23 +180,15 @@ function SelectedMachinePanel({
 
     <div className="absolute left-4 top-4 z-20 w-[310px] max-h-[calc(100%-32px)] overflow-y-auto rounded-xl border border-white/10 bg-[#0b1220]/95 p-4 shadow-2xl backdrop-blur-md">
 
-
-
       {/* =================================================
 
           HEADER
 
       ================================================= */}
 
-
-
       <div className="flex items-start justify-between">
 
-
-
         <div>
-
-
 
           <p className="text-[10px] uppercase tracking-widest text-cyan-400">
 
@@ -262,15 +196,11 @@ function SelectedMachinePanel({
 
           </p>
 
-
-
           <h4 className="mt-1 text-base font-semibold text-white">
 
             {machine.machine_code}
 
           </h4>
-
-
 
           <p className="mt-1 text-xs text-gray-500">
 
@@ -278,11 +208,7 @@ function SelectedMachinePanel({
 
           </p>
 
-
-
         </div>
-
-
 
         <button
 
@@ -294,17 +220,13 @@ function SelectedMachinePanel({
 
         >
 
-          ✕
+          âœ•
 
         </button>
 
 
 
       </div>
-
-
-
-
 
       {/* =================================================
 
@@ -313,18 +235,13 @@ function SelectedMachinePanel({
       ================================================= */}
 
 
-
       <div className="mt-4 flex items-center justify-between border-b border-white/10 pb-3">
-
-
 
         <span className="text-xs text-gray-500">
 
           Operational Status
 
         </span>
-
-
 
         <span
 
@@ -346,9 +263,34 @@ function SelectedMachinePanel({
 
       </div>
 
-
-
-
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[10px]">
+        {isOffline && (
+          <span className="text-gray-500">
+            Last-known condition:{" "}
+            {hasRecordedTelemetry ? (
+              <span
+                className="font-semibold uppercase"
+                style={{
+                  color: getStatusColor(
+                    getLastKnownHealthStatus(machine.health_score),
+                  ),
+                }}
+              >
+                {getLastKnownHealthStatus(machine.health_score)}
+              </span>
+            ) : (
+              <span className="font-semibold uppercase text-slate-500">
+                Unavailable
+              </span>
+            )}
+          </span>
+        )}
+        {hasRecordedTelemetry && (
+          <span className="text-gray-500">
+            Last telemetry: {formatTelemetryTimestamp(machine.updated_at)}
+          </span>
+        )}
+      </div>
 
       {/* =================================================
 
@@ -356,27 +298,21 @@ function SelectedMachinePanel({
 
       ================================================= */}
 
-
-
       <div className="mt-4 grid grid-cols-2 gap-3">
-
-
 
         <Metric
 
-          label="Health"
+          label={isOffline ? "Last-known health" : "Health"}
 
-          value={machine.health_score.toFixed(0)}
+          value={isOffline && !hasRecordedTelemetry ? "â€”" : machine.health_score.toFixed(0)}
 
           unit="%"
 
         />
 
-
-
         <Metric
 
-          label="Temperature"
+          label={isOffline ? "Last-known temp." : "Temperature"}
 
           value={
 
@@ -384,19 +320,17 @@ function SelectedMachinePanel({
 
               ? machine.temperature.toFixed(1)
 
-              : "—"
+              : "â€”"
 
           }
 
-          unit="°C"
+          unit="Â°C"
 
         />
 
-
-
         <Metric
 
-          label="Vibration"
+          label={isOffline ? "Last-known vibration" : "Vibration"}
 
           value={
 
@@ -404,7 +338,7 @@ function SelectedMachinePanel({
 
               ? machine.vibration.toFixed(2)
 
-              : "—"
+              : "â€”"
 
           }
 
@@ -416,7 +350,7 @@ function SelectedMachinePanel({
 
         <Metric
 
-          label="Power"
+          label={isOffline ? "Last-known power" : "Power"}
 
           value={
 
@@ -424,7 +358,7 @@ function SelectedMachinePanel({
 
               ? machine.power_consumption.toFixed(1)
 
-              : "—"
+              : "â€”"
 
           }
 
@@ -436,7 +370,7 @@ function SelectedMachinePanel({
 
         <Metric
 
-          label="Speed"
+          label={isOffline ? "Last-known speed" : "Speed"}
 
           value={
 
@@ -444,7 +378,7 @@ function SelectedMachinePanel({
 
               ? machine.rpm.toFixed(0)
 
-              : "—"
+              : "â€”"
 
           }
 
@@ -818,8 +752,6 @@ function SelectedMachinePanel({
 
               </div>
 
-
-
             </div>
 
 
@@ -888,6 +820,83 @@ function SelectedMachinePanel({
 
 
 
+      </div>
+
+
+      {/* =================================================
+          ACTIVE INCIDENTS
+      ================================================= */}
+
+      <div className="mt-4 rounded-lg border border-red-400/10 bg-red-950/10 p-3">
+        <div className="flex items-center justify-between">
+          <div>
+            <p className="text-[9px] uppercase tracking-widest text-red-400">
+              Incident Center
+            </p>
+            <p className="mt-1 text-xs font-medium text-gray-300">
+              Active Incidents
+            </p>
+          </div>
+
+          <span className="rounded-md border border-white/10 px-2 py-1 text-[10px] text-gray-300">
+            {machineIncidents.length}
+          </span>
+        </div>
+
+        {machineIncidents.length === 0 ? (
+          <p className="mt-3 text-[10px] text-emerald-300">
+            No active incidents for this machine.
+          </p>
+        ) : (
+          <div className="mt-3 space-y-2">
+            {machineIncidents.map((incident) => {
+              const critical =
+                incident.severity.toLowerCase() === "critical"
+
+              const incidentColor = critical
+                ? "#ef4444"
+                : "#f59e0b"
+
+              return (
+                <div
+                  key={incident.id}
+                  className="rounded-md border border-white/10 bg-white/[0.03] p-3"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className="text-[10px] font-bold uppercase"
+                      style={{ color: incidentColor }}
+                    >
+                      {incident.severity}
+                    </span>
+
+                    <span className="text-[9px] uppercase text-gray-500">
+                      {incident.status.replace("_", " ")}
+                    </span>
+                  </div>
+
+                  <p className="mt-2 text-xs font-semibold text-gray-200">
+                    {incident.title}
+                  </p>
+
+                  <p className="mt-1 text-[10px] leading-4 text-gray-400">
+                    {incident.description}
+                  </p>
+
+                  <p className="mt-2 text-[9px] text-gray-600">
+                    Incident #{incident.id}
+                  </p>
+                </div>
+              )
+            })}
+          </div>
+        )}
+
+        {incidentError && (
+          <p className="mt-2 text-[10px] text-amber-400">
+            {incidentError}
+          </p>
+        )}
       </div>
 
       {/* =================================================
@@ -960,6 +969,22 @@ function SelectedMachinePanel({
               />
             </div>
 
+            {maintenance.telemetry_id !== undefined && (
+              <div className="mt-2 rounded-md border border-white/5 bg-white/[0.02] p-2">
+                <p className="text-[9px] uppercase tracking-wide text-gray-600">
+                  Assessment Snapshot
+                </p>
+                <p className="mt-1 text-[10px] text-gray-400">
+                  Telemetry #{maintenance.telemetry_id}
+                </p>
+                {maintenance.telemetry_recorded_at && (
+                  <p className="mt-1 text-[9px] text-gray-500">
+                    Recorded: {formatTelemetryTimestamp(maintenance.telemetry_recorded_at)}
+                  </p>
+                )}
+              </div>
+            )}
+
             <div className="mt-3 border-t border-white/5 pt-3">
               <p className="text-[9px] uppercase tracking-wide text-gray-600">
                 Telemetry Trends
@@ -1030,19 +1055,12 @@ function SelectedMachinePanel({
 
 
           <p className="text-xs font-medium text-gray-400">
-
-            No telemetry available
-
+            {hasRecordedTelemetry ? "Telemetry is stale" : "No telemetry recorded"}
           </p>
-
-
-
           <p className="mt-1 text-[10px] leading-4 text-gray-600">
-
-            This machine is currently offline and has
-
-            not reported sensor telemetry.
-
+            {hasRecordedTelemetry
+              ? "No recent telemetry has been received. Sensor values shown above are last-known readings, not live measurements. Verify the last-reported timestamp before making operational decisions."
+              : "No sensor readings have been recorded for this machine. Metrics and health condition are unavailable until the first telemetry reading is received."}
           </p>
 
 
@@ -1160,12 +1178,12 @@ function TrendMetric({
 
   const trendSymbol =
     value === "increasing"
-      ? "↑"
+      ? "â†‘"
       : value === "decreasing"
-        ? "↓"
+        ? "â†“"
         : value === "stable"
-          ? "→"
-          : "—"
+          ? "â†’"
+          : "â€”"
 
   return (
     <div className="rounded-lg border border-white/5 bg-white/[0.02] p-2.5">
@@ -1202,50 +1220,60 @@ function TrendMetric({
 
 export default function DigitalTwin() {
 
-
-
   const [machines, setMachines] =
-
     useState<Machine[]>([])
 
+  const [backendConnected, setBackendConnected] = useState(false)
 
+  const [incidents, setIncidents] = useState<Incident[]>([])
+  const [incidentError, setIncidentError] = useState<string | null>(null)
 
   const [selectedMachineId, setSelectedMachineId] =
-
     useState<number | null>(null)
 
-
-
   const [anomaly, setAnomaly] =
-
     useState<AnomalyAnalysis | null>(null)
 
-
+  const [maintenance, setMaintenance] =
+    useState<MaintenanceAssessmentWithSnapshot | null>(null)
 
   const [anomalyLoading, setAnomalyLoading] =
-
     useState(false)
 
-
-
   const [anomalyError, setAnomalyError] =
-
     useState<string | null>(null)
 
+  const [maintenanceLoading, setMaintenanceLoading] =
+    useState(false)
 
+  const [maintenanceError, setMaintenanceError] =
+    useState<string | null>(null)
 
-  
 const [loading, setLoading] =
 
     useState(true)
-
-
 
   const [error, setError] =
 
     useState<string | null>(null)
 
 
+
+  // =======================================================
+
+  // SELECTED MACHINE
+
+  // =======================================================
+
+  const selectedMachine =
+
+    machines.find(
+
+      (machine) =>
+
+        machine.id === selectedMachineId,
+
+    ) ?? null
 
 
 
@@ -1280,8 +1308,7 @@ const [loading, setLoading] =
 
 
       setError(null)
-
-
+      setBackendConnected(true)
 
     } catch (err) {
 
@@ -1302,6 +1329,7 @@ const [loading, setLoading] =
         "Unable to load machine data.",
 
       )
+      setBackendConnected(false)
 
 
 
@@ -1319,243 +1347,145 @@ const [loading, setLoading] =
 
   }
 
-
-
-
-
-  // =======================================================
-
-  // LOAD MACHINE ANOMALY
-
-  // =======================================================
-
-
-
-  const loadAnomaly = async (
-
-    machineId: number,
-
-  ) => {
-
-
-
-    const machine = machines.find(
-
-      (item) => item.id === machineId,
-
-    )
-
-
-
-    // -------------------------------------------------------
-
-    // Offline machine
-
-    // -------------------------------------------------------
-
-
-
-    if (
-
-      machine &&
-
-      machine.status === "offline"
-
-    ) {
-
-      setAnomaly(null)
-
-      setAnomalyLoading(false)
-
-      setAnomalyError(
-
-        "Machine is offline. No telemetry available for anomaly analysis.",
-
-      )
-
-      return
-
-    }
-
-
-
+  const loadIncidents = async () => {
     try {
+      const result = await getActiveIncidents()
 
-
-
-      setAnomalyLoading(true)
-
-      setAnomalyError(null)
-
-
-
-      const result =
-
-        await getMachineAnomaly(
-
-          machineId,
-
-        )
-
-
-
-      setAnomaly(result)
-
-
+      setIncidents(result)
+      setIncidentError(null)
 
     } catch (err) {
+      console.error("Failed to load active incidents:", err)
 
-
-
-      console.error(
-
-        "Machine anomaly analysis failed:",
-
-        err,
-
+      setIncidentError(
+        "Active incidents are currently unavailable."
       )
-
-
-
-      setAnomaly(null)
-
-
-
-      setAnomalyError(
-
-        "Anomaly analysis is currently unavailable.",
-
-      )
-
-
-
-    } finally {
-
-
-
-      setAnomalyLoading(false)
-
-
-
     }
-
-
-
   }
 
 
 
 
+  // =======================================================
+  // LOAD ONE CONSOLIDATED OPERATIONS SNAPSHOT
+  // =======================================================
 
-  
-// =======================================================
+  useEffect(() => {
+    let cancelled = false
+    const loadOperationsSummary = async () => {
+      if (selectedMachineId === null || !selectedMachine) {
+        setAnomaly(null); setMaintenance(null)
+        setAnomalyError(null); setMaintenanceError(null)
+        setAnomalyLoading(false); setMaintenanceLoading(false)
+        return
+      }
+      if (selectedMachine.status === "offline") {
+        setAnomaly(null); setMaintenance(null)
+        setAnomalyLoading(false); setMaintenanceLoading(false)
+        setAnomalyError("Machine is offline. New AI assessments are paused until fresh telemetry resumes.")
+        setMaintenanceError("Machine is offline. A new maintenance assessment is paused until fresh telemetry resumes.")
+        return
+      }
 
-  // INITIAL LOAD + LIVE REFRESH
+      setAnomaly(null); setMaintenance(null)
+      setAnomalyLoading(true); setMaintenanceLoading(true)
+      setAnomalyError(null); setMaintenanceError(null)
+
+      try {
+        const result: OperationsSummary = await getMachineOperationsSummary(selectedMachineId)
+        if (cancelled) return
+
+        const snapshotAnomaly: AnomalyAnalysis = {
+          machine_id: result.machine.id,
+          telemetry_id: result.snapshot.telemetry_id,
+          recorded_at: result.snapshot.recorded_at,
+          temperature: result.telemetry.temperature,
+          vibration: result.telemetry.vibration,
+          power_consumption: result.telemetry.power_consumption,
+          rpm: result.telemetry.rpm,
+          is_anomaly: result.anomaly.is_anomaly,
+          anomaly_score: result.anomaly.anomaly_score,
+          risk_level: result.anomaly.risk_level,
+          training_records: result.anomaly.training_records,
+        }
+        const snapshotMaintenance: MaintenanceAssessmentWithSnapshot = {
+          machine_id: result.machine.id,
+          machine_code: result.machine.machine_code,
+          machine_name: result.machine.name,
+          status: result.health.status,
+          health_score: result.health.health_score,
+          anomaly_score: result.anomaly.anomaly_score,
+          risk_level: result.anomaly.risk_level,
+          temperature: result.telemetry.temperature,
+          vibration: result.telemetry.vibration,
+          power_consumption: result.telemetry.power_consumption,
+          rpm: result.telemetry.rpm,
+          temperature_trend: result.maintenance.temperature_trend,
+          vibration_trend: result.maintenance.vibration_trend,
+          power_trend: result.maintenance.power_trend,
+          rpm_trend: result.maintenance.rpm_trend,
+          maintenance_priority: result.maintenance.maintenance_priority,
+          recommended_action: result.maintenance.recommended_action,
+          evidence: result.maintenance.evidence,
+          assessed_at: result.maintenance.assessed_at,
+          telemetry_id: result.snapshot.telemetry_id,
+          telemetry_recorded_at: result.snapshot.recorded_at,
+        }
+        setAnomaly(snapshotAnomaly)
+        setMaintenance(snapshotMaintenance)
+      } catch (err) {
+        console.error("Machine operations summary failed:", err)
+        if (!cancelled) {
+          setAnomaly(null); setMaintenance(null)
+          setAnomalyError("Machine AI intelligence is currently unavailable.")
+          setMaintenanceError("Predictive maintenance assessment is currently unavailable.")
+        }
+      } finally {
+        if (!cancelled) {
+          setAnomalyLoading(false); setMaintenanceLoading(false)
+        }
+      }
+    }
+    loadOperationsSummary()
+    return () => { cancelled = true }
+  }, [
+    selectedMachineId,
+    selectedMachine?.status,
+    selectedMachine?.updated_at,
+  ])
+
+    // INITIAL LOAD + LIVE REFRESH
 
   // =======================================================
 
 
 
   useEffect(() => {
-
-
-
     loadMachines()
-
-
-
     const interval =
-
       window.setInterval(
-
         loadMachines,
-
         5000,
-
       )
 
-
-
     return () => {
-
       window.clearInterval(interval)
-
     }
-
-
 
   }, [])
 
-
-
-
-
-  // =======================================================
-
-  // LOAD ANOMALY WHEN MACHINE IS SELECTED
-
-  // =======================================================
-
-
-
   useEffect(() => {
+    loadIncidents()
 
-    if (selectedMachineId === null) {
-
-      setAnomaly(null)
-      setAnomalyError(null)
-      setAnomalyLoading(false)
-
-
-      return
-    }
-
-    loadAnomaly(
-      selectedMachineId,
+    const interval = window.setInterval(
+      loadIncidents,
+      5000,
     )
-
-
-    const interval =
-      window.setInterval(
-        () => {
-          loadAnomaly(
-            selectedMachineId,
-          )
-        },
-        5000,
-      )
 
     return () => {
       window.clearInterval(interval)
     }
-
-  }, [
-    selectedMachineId,
-  ])
-
-
-
-  // =======================================================
-
-  // SELECTED MACHINE
-
-  // =======================================================
-
-
-
-  const selectedMachine =
-
-    machines.find(
-
-      (machine) =>
-
-        machine.id === selectedMachineId,
-
-    ) ?? null
-
-
-
-
+  }, [])
 
   // =======================================================
 
@@ -1569,51 +1499,26 @@ const [loading, setLoading] =
 
     <div className="relative overflow-hidden rounded-xl border border-white/10 bg-[#020617]">
 
-
-
-
-
       {/* ===================================================
 
           LOADING OVERLAY
 
       =================================================== */}
 
-
-
       {loading && (
 
         <div className="absolute inset-0 z-30 grid place-items-center bg-[#020617]/90">
-
-
-
           <div className="text-center">
-
-
-
             <div className="mx-auto h-7 w-7 animate-spin rounded-full border-2 border-cyan-400/20 border-t-cyan-400" />
-
-
-
             <p className="mt-3 text-xs text-gray-500">
 
               Loading Digital Twin...
 
             </p>
 
-
-
           </div>
-
-
-
         </div>
-
       )}
-
-
-
-
 
       {/* ===================================================
 
@@ -1621,25 +1526,15 @@ const [loading, setLoading] =
 
       =================================================== */}
 
-
-
       {error && !loading && (
 
         <div className="absolute inset-0 z-30 grid place-items-center bg-[#020617]/90">
-
-
-
           <div className="text-center">
-
-
-
             <p className="text-sm text-red-400">
 
               {error}
 
             </p>
-
-
 
             <button
 
@@ -1655,19 +1550,10 @@ const [loading, setLoading] =
 
             </button>
 
-
-
           </div>
 
-
-
         </div>
-
       )}
-
-
-
-
 
       {/* ===================================================
 
@@ -1676,32 +1562,22 @@ const [loading, setLoading] =
       =================================================== */}
 
 
-
       {selectedMachine && (
-
         <SelectedMachinePanel
-
           machine={selectedMachine}
-
           anomaly={anomaly}
-
           anomalyLoading={anomalyLoading}
-
           anomalyError={anomalyError}
-
+          maintenance={maintenance}
+          maintenanceLoading={maintenanceLoading}
+          maintenanceError={maintenanceError}
+          incidents={incidents}
+          incidentError={incidentError}
           onClose={() =>
-
             setSelectedMachineId(null)
-
           }
-
         />
-
       )}
-
-
-
-
 
       {/* ===================================================
 
@@ -1709,11 +1585,7 @@ const [loading, setLoading] =
 
       =================================================== */}
 
-
-
       <div className="h-[480px] w-full">
-
-
 
                 <Suspense fallback={
           <div className="grid h-[480px] w-full place-items-center text-xs text-gray-500" role="status">
@@ -1722,18 +1594,14 @@ const [loading, setLoading] =
         }>
           <DigitalTwinScene
             machines={machines}
+            incidents={incidents}
             selectedMachineId={selectedMachineId}
             onSelectMachine={setSelectedMachineId}
             onClearSelection={() => setSelectedMachineId(null)}
           />
         </Suspense>
 
-
-
       </div>
-
-
-
 
 
       {/* ===================================================
@@ -1743,45 +1611,33 @@ const [loading, setLoading] =
       =================================================== */}
 
 
-
       <div className="flex items-center justify-between border-t border-white/10 bg-[#0b1220] px-4 py-3">
-
-
 
         <div className="flex items-center gap-2">
 
-
-
-          <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
-
-
+          <span
+            className={`h-2 w-2 rounded-full ${
+              backendConnected ? "bg-emerald-400" : "bg-rose-500"
+            }`}
+          />
 
           <span className="text-[10px] uppercase tracking-widest text-gray-500">
 
-            Live Digital Twin
+            {backendConnected ? "Backend Connected" : "Backend Disconnected"}
 
           </span>
 
-
-
         </div>
-
-
 
         <div className="text-[10px] text-gray-600">
-
-          {machines.length} Assets Connected
-
+          <span className="mr-2 uppercase tracking-wider text-gray-500">
+            Asset connectivity
+          </span>
+          {machines.filter((machine) => machine.status !== "offline").length} Online
+          {" Â· "}
+          {machines.filter((machine) => machine.status === "offline").length} Offline
         </div>
-
-
-
       </div>
-
-
-
     </div>
-
   )
-
 }

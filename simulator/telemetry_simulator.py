@@ -1,3 +1,4 @@
+
 import argparse
 import random
 import time
@@ -5,7 +6,7 @@ import time
 import requests
 
 
-API_URL = "http://127.0.0.1:8001/telemetry/1"
+BASE_API_URL = "http://127.0.0.1:8001/telemetry"
 
 
 def generate_normal_telemetry():
@@ -39,34 +40,30 @@ def generate_critical_telemetry():
 
 
 def generate_telemetry(mode):
-    if mode == "normal":
-        return generate_normal_telemetry()
-
-    if mode == "warning":
-        return generate_warning_telemetry()
-
-    if mode == "critical":
-        return generate_critical_telemetry()
-
-    raise ValueError(f"Unsupported mode: {mode}")
+    generators = {
+        "normal": generate_normal_telemetry,
+        "warning": generate_warning_telemetry,
+        "critical": generate_critical_telemetry,
+    }
+    return generators[mode]()
 
 
-def send_telemetry(mode):
+def send_telemetry(machine_id, mode):
     data = generate_telemetry(mode)
+    url = f"{BASE_API_URL}/{machine_id}"
 
     response = requests.post(
-        API_URL,
+        url,
         params=data,
         timeout=10,
     )
-
     response.raise_for_status()
 
     result = response.json()
 
     print(
-        f"[{mode.upper()}] Telemetry sent | "
-        f"Temp: {result['temperature']}°C | "
+        f"[{mode.upper()}] Machine ID: {machine_id} | "
+        f"Temp: {result['temperature']} C | "
         f"Vibration: {result['vibration']} mm/s | "
         f"Power: {result['power_consumption']} kW | "
         f"RPM: {result['rpm']}"
@@ -77,35 +74,40 @@ def parse_arguments():
     parser = argparse.ArgumentParser(
         description="ForgeTwin AI - Machine Telemetry Simulator"
     )
-
     parser.add_argument(
         "--mode",
         choices=["normal", "warning", "critical"],
         default="normal",
         help="Machine operating condition",
     )
-
+    parser.add_argument(
+        "--machine-id",
+        type=int,
+        choices=[1, 7],
+        default=1,
+        help="Machine database ID: 1 for CNC001, 7 for CNC002",
+    )
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_arguments()
 
+    machine_name = {1: "CNC001", 7: "CNC002"}[args.machine_id]
+
     print("ForgeTwin AI - Telemetry Simulator")
-    print("Machine: CNC001 (ID: 1)")
+    print(f"Machine: {machine_name} (ID: {args.machine_id})")
     print(f"Operating mode: {args.mode.upper()}")
     print("Sending telemetry every 5 seconds...")
     print("Press CTRL+C to stop.\n")
 
     while True:
         try:
-            send_telemetry(args.mode)
+            send_telemetry(args.machine_id, args.mode)
             time.sleep(5)
-
         except requests.RequestException as error:
             print(f"API connection error: {error}")
             time.sleep(5)
-
         except KeyboardInterrupt:
             print("\nTelemetry simulator stopped.")
             break

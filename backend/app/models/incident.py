@@ -1,6 +1,13 @@
 from datetime import datetime
 
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import (
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -68,14 +75,31 @@ class Incident(Base):
         index=True,
     )
 
-    created_at: Mapped[datetime] = mapped_column(
+    operator_note: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+
+    acknowledged_at: Mapped[datetime | None] = mapped_column(
         DateTime,
-        default=datetime.utcnow,
-        nullable=False,
-        index=True,
+        nullable=True,
     )
 
     resolved_at: Mapped[datetime | None] = mapped_column(
         DateTime,
         nullable=True,
+    )
+
+    # Set after a healthy telemetry reading confirms recovery
+    # following an operator-resolved incident.
+    recovery_confirmed_at: Mapped[datetime | None] = mapped_column(
+        DateTime,
+        nullable=True,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=datetime.utcnow,
+        nullable=False,
+        index=True,
     )

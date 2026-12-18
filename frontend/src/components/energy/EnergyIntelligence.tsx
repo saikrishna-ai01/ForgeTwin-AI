@@ -1,4 +1,3 @@
-
 import { useEffect, useMemo, useState } from "react"
 import {
   Activity,
@@ -56,6 +55,18 @@ type EnergyIntelligenceProps = {
   machine: Machine | null
 }
 
+/**
+ * Backend timestamps without a timezone suffix are UTC.
+ * Parse them as UTC instead of allowing JavaScript to treat
+ * them as local time. Preserve timestamps with an explicit
+ * timezone or UTC offset.
+ */
+function parseBackendTimestamp(value: string): Date {
+  const hasTimezone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(value)
+
+  return new Date(hasTimezone ? value : `${value}Z`)
+}
+
 export default function EnergyIntelligence({
   machine,
 }: EnergyIntelligenceProps) {
@@ -64,54 +75,59 @@ export default function EnergyIntelligence({
   const [error, setError] = useState<string | null>(null)
   const [now, setNow] = useState(() => Date.now())
 
-  async function loadEnergyAnalytics() {
-    if (!machine) {
-      setData(null)
-      setLoading(false)
-      return
-    }
-
-    try {
-      const response = await fetch(
-        `http://127.0.0.1:8001/analytics/energy/${machine.id}?hours=1`,
-      )
-
-      if (!response.ok) {
-        const body = await response.json().catch(() => null)
-        throw new Error(
-          body?.detail ?? "Unable to load energy analytics.",
-        )
-      }
-
-      const result = (await response.json()) as EnergyAnalytics
-      setData(result)
-      setError(null)
-    } catch (err) {
-      console.error("Energy analytics loading failed:", err)
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Unable to load energy analytics.",
-      )
-    } finally {
-      setLoading(false)
-    }
-  }
-
   useEffect(() => {
     let cancelled = false
 
-    async function refresh() {
-      if (!cancelled) {
-        await loadEnergyAnalytics()
+    async function loadEnergyAnalytics() {
+      if (!machine) {
+        if (!cancelled) {
+          setData(null)
+          setLoading(false)
+        }
+        return
+      }
+
+      try {
+        const response = await fetch(
+          `http://127.0.0.1:8001/analytics/energy/${machine.id}?hours=1`,
+          { cache: "no-store" },
+        )
+
+        if (!response.ok) {
+          const body = await response.json().catch(() => null)
+
+          throw new Error(
+            body?.detail ?? "Unable to load energy analytics.",
+          )
+        }
+
+        const result = (await response.json()) as EnergyAnalytics
+
+        if (!cancelled) {
+          setData(result)
+          setError(null)
+        }
+      } catch (err) {
+        if (!cancelled) {
+          console.error("Energy analytics loading failed:", err)
+          setError(
+            err instanceof Error
+              ? err.message
+              : "Unable to load energy analytics.",
+          )
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false)
+        }
       }
     }
 
     setLoading(true)
-    void refresh()
+    void loadEnergyAnalytics()
 
     const interval = window.setInterval(() => {
-      void refresh()
+      void loadEnergyAnalytics()
     }, 5000)
 
     return () => {
@@ -120,7 +136,7 @@ export default function EnergyIntelligence({
     }
   }, [machine?.id])
 
-  // Update freshness even if the API request fails.
+  // Re-evaluate reading freshness every second.
   useEffect(() => {
     const interval = window.setInterval(() => {
       setNow(Date.now())
@@ -130,13 +146,13 @@ export default function EnergyIntelligence({
   }, [])
 
   const lastReadingTimestamp = data
-    ? new Date(data.latest_reading.recorded_at).getTime()
+    ? parseBackendTimestamp(data.latest_reading.recorded_at).getTime()
     : Number.NaN
 
   const readingAgeMs = now - lastReadingTimestamp
 
-  // The simulator normally reports every 5 seconds.
-  // A reading is considered fresh only for 15 seconds.
+  // The simulator normally sends readings every five seconds.
+  // Allow up to 15 seconds for normal polling and processing delays.
   const isTelemetryFresh =
     Boolean(data) &&
     machine?.status !== "offline" &&
@@ -333,6 +349,7 @@ export default function EnergyIntelligence({
 
       {/* ANALYTICS */}
       <div className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-3">
+        {/* POWER PROFILE */}
         <div className="rounded-xl border border-white/10 bg-[#0d1422] p-5 xl:col-span-2">
           <div className="flex items-start justify-between">
             <div>
@@ -481,7 +498,9 @@ export default function EnergyIntelligence({
           <div className="text-left sm:text-right">
             <p className="text-xs text-gray-600">Last updated</p>
             <p className="mt-1 text-xs text-gray-400">
-              {new Date(data.latest_reading.recorded_at).toLocaleString()}
+              {parseBackendTimestamp(
+                data.latest_reading.recorded_at,
+              ).toLocaleString()}
             </p>
             <p
               className={`mt-2 text-[10px] ${
@@ -526,6 +545,7 @@ function EnergyMetric({
           {icon}
         </div>
       </div>
+
       <div className="mt-4 flex items-baseline gap-1.5">
         <span className="text-2xl font-semibold">{value.toFixed(2)}</span>
         <span className="text-xs text-gray-600">{unit}</span>

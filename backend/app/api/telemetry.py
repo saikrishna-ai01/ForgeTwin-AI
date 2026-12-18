@@ -220,5 +220,6 @@ def get_machine_telemetry(
         db.query(Telemetry)
         .filter(Telemetry.machine_id == machine_id)
         .order_by(Telemetry.recorded_at.desc())
+        .limit(30)
         .all()
     )

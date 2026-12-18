@@ -1,4 +1,4 @@
-const API_BASE_URL = "http://127.0.0.1:8001"
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8001"
 
 export interface Machine {
   id: number
@@ -108,6 +108,23 @@ export interface MaintenanceAssessment {
 /* =========================================================
    LIVE OPERATIONS
 ========================================================= */
+
+export interface OperationsSummary {
+  snapshot: { telemetry_id: number; recorded_at: string; telemetry_is_stale?: boolean; telemetry_age_seconds?: number }
+  machine: { id: number; machine_code: string; name: string; machine_type: string; location: string; status: string; connectivity_status?: string; health_status?: string; health_score: number; is_active: boolean; is_online?: boolean; telemetry_is_stale?: boolean; telemetry_last_received_at?: string | null; telemetry_age_seconds?: number | null }
+  telemetry: { id: number; temperature: number; vibration: number; power_consumption: number; rpm: number; recorded_at: string; is_stale?: boolean; age_seconds?: number }
+  health: {
+    health_score: number
+    status: string
+    temperature_status: string
+    vibration_status: string
+    power_status: string
+    rpm_status: string
+  }
+  anomaly: { is_anomaly: boolean; anomaly_score: number; risk_level: string; training_records: number; available_training_records?: number; analysis_status?: string; message?: string | null }
+  maintenance: { maintenance_priority: string; recommended_action: string; temperature_trend: string; vibration_trend: string; power_trend: string; rpm_trend: string; evidence: string[]; assessed_at: string }
+  incidents: Incident[]
+}
 
 export interface LiveOperationsMachine {
   id: number
@@ -272,5 +289,13 @@ export async function getLiveOperations(): Promise<LiveOperationsData> {
     )
   }
 
+  return response.json()
+}
+/* CONSOLIDATED MACHINE OPERATIONS SNAPSHOT */
+export async function getMachineOperationsSummary(machineId: number): Promise<OperationsSummary> {
+  const response = await fetch(`${API_BASE_URL}/machines/${machineId}/operations-summary`)
+  if (!response.ok) {
+    throw new Error(`Machine operations summary API failed: ${response.status}`)
+  }
   return response.json()
 }
